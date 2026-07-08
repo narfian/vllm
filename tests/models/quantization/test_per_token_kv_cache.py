@@ -93,3 +93,71 @@ def test_per_token_head_kv_cache_accuracy(
             name_0="bf16_kv_cache",
             name_1=f"{kv_cache_dtype}_kv_cache",
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Per-token-head KV cache requires CUDA or ROCm GPU.",
+)
+@pytest.mark.parametrize(
+    "rotation_mode,hadamard_order,rotate_v",
+    [
+        ("bdr", 16, False),
+        ("bdr", 128, False),
+        ("bdr", 16, True),
+    ],
+    ids=["bdr16-k", "bdr128-k", "bdr16-kv"],
+)
+def test_int4_bdr_kv_cache_accuracy(
+    vllm_runner,
+    example_prompts,
+    rotation_mode: str,
+    hadamard_order: int,
+    rotate_v: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INT4 KV cache with saw-int4 BDR rotation stays logprobs-close to bf16.
+
+    Pure INT4 without rotation ("none") is deliberately not asserted close:
+    it is an ablation mode that is expected to degrade accuracy.
+    """
+    model = "meta-llama/Llama-3.2-1B-Instruct"
+    with monkeypatch.context() as m:
+        m.setenv("TOKENIZERS_PARALLELISM", "true")
+        m.setenv("VLLM_KV_ROTATION_MODE", rotation_mode)
+        m.setenv("VLLM_KV_HADAMARD_ORDER", str(hadamard_order))
+        m.setenv("VLLM_KV_ROTATE_V", "1" if rotate_v else "0")
+
+        MAX_MODEL_LEN = 1024
+        NUM_LOG_PROBS = 8
+        max_tokens = 4
+
+        with vllm_runner(
+            model,
+            max_model_len=MAX_MODEL_LEN,
+            enforce_eager=True,
+            kv_cache_dtype="auto",
+            attention_config={"backend": "TRITON_ATTN"},
+        ) as vllm_model:
+            baseline_outputs = vllm_model.generate_greedy_logprobs(
+                example_prompts, max_tokens, NUM_LOG_PROBS
+            )
+
+        with vllm_runner(
+            model,
+            max_model_len=MAX_MODEL_LEN,
+            enforce_eager=True,
+            kv_cache_dtype="int4_per_token_head",
+            calculate_kv_scales=True,
+            attention_config={"backend": "TRITON_ATTN"},
+        ) as vllm_model:
+            test_outputs = vllm_model.generate_greedy_logprobs(
+                example_prompts, max_tokens, NUM_LOG_PROBS
+            )
+
+        check_logprobs_close(
+            outputs_0_lst=baseline_outputs,
+            outputs_1_lst=test_outputs,
+            name_0="bf16_kv_cache",
+            name_1=f"int4_bdr_{hadamard_order}_kv_cache",
+        )

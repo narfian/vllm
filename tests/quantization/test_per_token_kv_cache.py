@@ -23,7 +23,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.ops.int4_per_token_head import single_rht
+from vllm.v1.attention.ops.int4_per_token_head import (
+    _get_rotation_config,
+    _reset_rotation_config_for_testing,
+    block_hadamard,
+    single_rht,
+)
 from vllm.v1.kv_cache_interface import KVQuantMode, is_quantized_kv_cache
 
 DEVICE_TYPE = current_platform.device_type
@@ -721,3 +726,265 @@ def test_triton_unified_attention_per_token_head_scale(
     else:
         atol, rtol = 5e-2, 5e-2
     torch.testing.assert_close(output_q, output_ref, atol=atol, rtol=rtol)
+
+
+# ===========================================================================
+# 7. INT4 rotation modes (rht / none / bdr — saw-int4 BDR)
+# ===========================================================================
+ROTATION_MODE_PARAMS = [
+    # (mode, order, rotate_v)
+    ("rht", None, None),
+    ("none", None, None),
+    ("bdr", 16, False),
+    ("bdr", 128, False),
+    ("bdr", 16, True),
+]
+ROTATION_MODE_IDS = ["rht", "none", "bdr16-k", "bdr128-k", "bdr16-kv"]
+
+
+@pytest.fixture
+def rotation_env(monkeypatch):
+    """Set the INT4 rotation env vars and reset the cached config."""
+
+    def _set(mode: str, order: int | None = None, rotate_v: bool | None = None):
+        monkeypatch.setenv("VLLM_KV_ROTATION_MODE", mode)
+        if order is not None:
+            monkeypatch.setenv("VLLM_KV_HADAMARD_ORDER", str(order))
+        if rotate_v is not None:
+            monkeypatch.setenv("VLLM_KV_ROTATE_V", "1" if rotate_v else "0")
+        _reset_rotation_config_for_testing()
+
+    yield _set
+    _reset_rotation_config_for_testing()
+
+
+def test_block_hadamard_properties():
+    """block_hadamard is orthonormal, self-inverse and equals the
+    block-diagonal H/sqrt(order) matmul (exact math on CPU, tier 3)."""
+    from vllm.v1.attention.ops.int4_per_token_head import _get_hadamard_matrix
+
+    torch.manual_seed(0)
+    head_size = 128
+    x = torch.randn(3, 5, head_size, dtype=torch.float32)
+    for order in (2, 16, 32, 128):
+        y = block_hadamard(x, order)
+        torch.testing.assert_close(y.norm(dim=-1), x.norm(dim=-1))
+        torch.testing.assert_close(block_hadamard(y, order), x)
+        H = _get_hadamard_matrix(order, torch.float32, x.device) * order**-0.5
+        H_full = torch.block_diag(*([H] * (head_size // order)))
+        torch.testing.assert_close(y, x @ H_full)
+
+    with pytest.raises(ValueError, match="must divide"):
+        block_hadamard(x, 48)
+
+
+def test_rotation_config_defaults(rotation_env):
+    rotation_env("rht")
+    assert _get_rotation_config() == ("rht", 16, True)
+    rotation_env("bdr", order=32)
+    assert _get_rotation_config() == ("bdr", 32, False)
+    rotation_env("bdr", order=32, rotate_v=True)
+    assert _get_rotation_config() == ("bdr", 32, True)
+    # "none" never rotates V, even when forced on.
+    rotation_env("none", rotate_v=True)
+    assert _get_rotation_config() == ("none", 16, False)
+
+
+def test_rotation_config_rejects_bad_order(rotation_env):
+    rotation_env("bdr", order=48)
+    with pytest.raises(ValueError, match="power of 2"):
+        _get_rotation_config()
+
+
+@pytest.mark.parametrize(
+    "mode,order,rotate_v", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
+)
+@torch.inference_mode()
+def test_int4_write_round_trip_rotation_modes(rotation_env, mode, order, rotate_v):
+    """Kernel-quantized cache dequantizes back to the input under each
+    rotation mode's inverse."""
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash_per_token_head_quant,
+    )
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    rotation_env(mode, order=order, rotate_v=rotate_v)
+    _, cfg_order, cfg_rotate_v = _get_rotation_config()
+
+    num_tokens, num_heads, head_size, block_size = 16, 4, 128, 16
+    num_blocks = num_tokens // block_size + 2
+
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(num_tokens, num_heads, head_size, dtype=torch.bfloat16)
+    key_cache = torch.zeros(
+        num_blocks, block_size, num_heads, head_size // 2, dtype=torch.uint8
+    )
+    value_cache = torch.zeros_like(key_cache)
+    k_scale_cache = torch.ones(num_blocks, block_size, num_heads, dtype=torch.float32)
+    v_scale_cache = torch.ones_like(k_scale_cache)
+    slot_mapping = torch.arange(num_tokens, dtype=torch.long)
+
+    triton_reshape_and_cache_flash_per_token_head_quant(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        k_scale_cache,
+        v_scale_cache,
+        slot_mapping,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+    )
+
+    def _unrotate(x: torch.Tensor, is_v: bool) -> torch.Tensor:
+        if is_v and not cfg_rotate_v:
+            return x
+        if mode == "rht":
+            return single_rht(x, inverse=True) / head_size
+        if mode == "bdr":
+            return block_hadamard(x, cfg_order)
+        return x
+
+    for i in range(num_tokens):
+        blk, off = i // block_size, i % block_size
+        for data, cache, sc, is_v in [
+            (key, key_cache, k_scale_cache, False),
+            (value, value_cache, v_scale_cache, True),
+        ]:
+            sc_bits = sc[blk, off].view(torch.int32)
+            zp = (sc_bits & 0xF).to(torch.float32)
+            clean_sc = (sc_bits & -16).view(torch.float32)
+            packed = cache[blk, off]
+            full = torch.zeros(num_heads, head_size, dtype=torch.float32)
+            full[:, 0::2] = (packed & 0xF).to(torch.float32)
+            full[:, 1::2] = ((packed >> 4) & 0xF).to(torch.float32)
+            deq = _unrotate((full - zp[:, None]) * clean_sc[:, None], is_v)
+            torch.testing.assert_close(deq, data[i].float(), atol=0.3, rtol=0.3)
+
+
+@pytest.mark.parametrize(
+    "mode,order,rotate_v", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
+)
+@pytest.mark.parametrize("q_len,kv_len", [(1, 128), (64, 64)])
+@pytest.mark.parametrize("num_heads", [(4, 4), (8, 4)])
+@torch.inference_mode()
+def test_int4_unified_attention_e2e_rotation_modes(
+    rotation_env,
+    mode: str,
+    order: int | None,
+    rotate_v: bool | None,
+    q_len: int,
+    kv_len: int,
+    num_heads: tuple[int, int],
+):
+    """Full write-kernel → read-kernel chain vs bf16 attention on the
+    original (unquantized, unrotated) K/V."""
+    from vllm.utils.math_utils import next_power_of_2
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash_per_token_head_quant,
+    )
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    rotation_env(mode, order=order, rotate_v=rotate_v)
+
+    num_query_heads, num_kv_heads = num_heads
+    head_size, block_size = 128, 16
+    num_blocks = kv_len // block_size + 2
+    scale = head_size**-0.5
+
+    query = torch.randn(q_len, num_query_heads, head_size, dtype=torch.bfloat16)
+    key = torch.randn(kv_len, num_kv_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(kv_len, num_kv_heads, head_size, dtype=torch.bfloat16)
+
+    key_cache_q = torch.zeros(
+        num_blocks, block_size, num_kv_heads, head_size // 2, dtype=torch.uint8
+    )
+    value_cache_q = torch.zeros_like(key_cache_q)
+    k_scale_cache = torch.ones(
+        num_blocks, block_size, num_kv_heads, dtype=torch.float32
+    )
+    v_scale_cache = torch.ones_like(k_scale_cache)
+    slot_mapping = torch.arange(kv_len, dtype=torch.long)
+
+    triton_reshape_and_cache_flash_per_token_head_quant(
+        key,
+        value,
+        key_cache_q,
+        value_cache_q,
+        k_scale_cache,
+        v_scale_cache,
+        slot_mapping,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+    )
+
+    key_cache_ref = torch.zeros(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache_ref = torch.zeros_like(key_cache_ref)
+    key_cache_ref.view(-1, num_kv_heads, head_size)[slot_mapping] = key
+    value_cache_ref.view(-1, num_kv_heads, head_size)[slot_mapping] = value
+
+    block_tables = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+    cu_query_lens = torch.tensor([0, q_len], dtype=torch.int32)
+    kv_lens_t = torch.tensor([kv_len], dtype=torch.int32)
+
+    head_size_padded = next_power_of_2(head_size)
+    seq_threshold_3D = 0
+    num_par_softmax_segments = 16
+    softmax_segm_output = torch.empty(
+        (seq_threshold_3D, num_query_heads, num_par_softmax_segments, head_size_padded),
+        dtype=torch.float32,
+    )
+    softmax_segm_max = torch.empty(
+        (seq_threshold_3D, num_query_heads, num_par_softmax_segments),
+        dtype=torch.float32,
+    )
+    softmax_segm_expsum = torch.empty(
+        (seq_threshold_3D, num_query_heads, num_par_softmax_segments),
+        dtype=torch.float32,
+    )
+
+    common = dict(
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens_t,
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=seq_threshold_3D,
+        num_par_softmax_segments=num_par_softmax_segments,
+        softmax_segm_output=softmax_segm_output,
+        softmax_segm_max=softmax_segm_max,
+        softmax_segm_expsum=softmax_segm_expsum,
+    )
+
+    output_q = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache_q,
+        v=value_cache_q,
+        out=output_q,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+        k_scale_cache=k_scale_cache,
+        v_scale_cache=v_scale_cache,
+        **common,
+    )
+
+    output_ref = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache_ref,
+        v=value_cache_ref,
+        out=output_ref,
+        **common,
+    )
+
+    torch.testing.assert_close(output_q, output_ref, atol=0.25, rtol=0.25)

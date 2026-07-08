@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
@@ -862,9 +863,9 @@ def reshape_and_cache_int4(
     k_scale_cache: torch.Tensor,
     v_scale_cache: torch.Tensor,
 ) -> None:
-    """Pre-rotate (RHT), pack to INT4 and write into the paged cache."""
-    key = single_rht(key.float()).to(key.dtype)
-    value = single_rht(value.float()).to(value.dtype)
+    """Pre-rotate (per VLLM_KV_ROTATION_MODE), pack to INT4 and write into
+    the paged cache."""
+    key, value = _rotate_kv_for_write(key, value)
     _run_reshape_kernel(
         _reshape_cache_int4_kernel,
         key=key,
@@ -908,14 +909,22 @@ def unified_attention_int4(
 ) -> None:
     """Paged attention over the INT4 packed cache, writing into *out*.
 
-    The forward RHT has norm ``sqrt(head_size)``, so ``softmax_scale`` is
-    divided by ``head_size`` and the inverse RHT divides the output by
-    ``head_size`` as well.
+    Q is rotated to match the rotated K in the cache.  The unnormalized
+    forward RHT has norm ``sqrt(head_size)``, so in "rht" mode
+    ``softmax_scale`` is divided by ``head_size`` and the inverse RHT
+    divides the output by ``head_size`` as well.  The "bdr" block
+    Hadamard is orthonormal (and self-inverse), so it needs no scale
+    compensation; "none" applies no rotation at all.  The output inverse
+    is applied only when V was rotated at write time.
     """
+    mode, order, rotate_v = _get_rotation_config()
     q_orig_dtype = q.dtype
-    q = single_rht(q.float()).to(q_orig_dtype)
     head_size = q.shape[2]
-    softmax_scale = softmax_scale / head_size
+    if mode == "rht":
+        q = single_rht(q.float()).to(q_orig_dtype)
+        softmax_scale = softmax_scale / head_size
+    elif mode == "bdr":
+        q = block_hadamard(q.float(), order).to(q_orig_dtype)
 
     _launch_packed_attn(
         q=q,
@@ -945,8 +954,12 @@ def unified_attention_int4(
         packing_factor=_INT4_PACKING_FACTOR,
     )
 
-    out_f = single_rht(out.float(), inverse=True) / head_size
-    out.copy_(out_f.to(q_orig_dtype))
+    if rotate_v:
+        if mode == "rht":
+            out_f = single_rht(out.float(), inverse=True) / head_size
+        else:
+            out_f = block_hadamard(out.float(), order)
+        out.copy_(out_f.to(q_orig_dtype))
 
 
 # ----------------------------------------------------------------------
@@ -1153,3 +1166,60 @@ def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
         return fast_hadamard_transform(x) * d1
     else:
         return fast_hadamard_transform(x * d1)
+
+
+def block_hadamard(x: torch.Tensor, order: int) -> torch.Tensor:
+    """Normalized block-diagonal Walsh-Hadamard transform (saw-int4 BDR).
+
+    Applies H_order / sqrt(order) independently to each contiguous
+    *order*-sized block of the last dimension.  Orthonormal and symmetric,
+    hence self-inverse: ``block_hadamard(block_hadamard(x, n), n) == x``.
+    """
+    d = x.shape[-1]
+    if d % order:
+        raise ValueError(
+            f"VLLM_KV_HADAMARD_ORDER={order} must divide head_dim={d}"
+        )
+    blocks = x.contiguous().view(*x.shape[:-1], d // order, order)
+    return (fast_hadamard_transform(blocks) * order**-0.5).view(x.shape)
+
+
+# (mode, bdr_order, rotate_v) — resolved from env once, reset via
+# _reset_rotation_config_for_testing().
+_ROTATION_CONFIG: tuple[str, int, bool] | None = None
+
+
+def _get_rotation_config() -> tuple[str, int, bool]:
+    global _ROTATION_CONFIG
+    if _ROTATION_CONFIG is None:
+        mode = envs.VLLM_KV_ROTATION_MODE
+        order = envs.VLLM_KV_HADAMARD_ORDER
+        if mode == "bdr" and (order < 2 or order & (order - 1)):
+            raise ValueError(
+                f"VLLM_KV_HADAMARD_ORDER must be a power of 2 >= 2, got {order}"
+            )
+        rotate_v = envs.VLLM_KV_ROTATE_V
+        if rotate_v is None:
+            rotate_v = mode == "rht"
+        _ROTATION_CONFIG = (mode, order, rotate_v and mode != "none")
+    return _ROTATION_CONFIG
+
+
+def _reset_rotation_config_for_testing() -> None:
+    global _ROTATION_CONFIG
+    _ROTATION_CONFIG = None
+
+
+def _rotate_kv_for_write(
+    key: torch.Tensor, value: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mode, order, rotate_v = _get_rotation_config()
+    if mode == "rht":
+        key = single_rht(key.float()).to(key.dtype)
+        if rotate_v:
+            value = single_rht(value.float()).to(value.dtype)
+    elif mode == "bdr":
+        key = block_hadamard(key.float(), order).to(key.dtype)
+        if rotate_v:
+            value = block_hadamard(value.float(), order).to(value.dtype)
+    return key, value

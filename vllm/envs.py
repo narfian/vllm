@@ -88,6 +88,14 @@ if TYPE_CHECKING:
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
     VLLM_TRITON_ATTN_USE_TD: bool | None = None
+    VLLM_KV_ROTATION_MODE: Literal["rht", "none", "bdr"] = "rht"
+    VLLM_KV_HADAMARD_ORDER: int = 16
+    VLLM_KV_ROTATE_V: bool | None = None
+    VLLM_KV_CENTROIDS_PATH: str | None = None
+    VLLM_KV_N_CLUSTERS: int = 16
+    VLLM_DUMP_KVCACHE: bool = False
+    VLLM_DUMP_KVCACHE_TOKENS: int = 512
+    VLLM_DUMP_KVCACHE_DIR: str | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -589,6 +597,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TRITON_ATTN_USE_TD": lambda: {"1": True, "0": False}.get(
         os.getenv("VLLM_TRITON_ATTN_USE_TD", "").strip()
     ),
+    # Rotation applied to K/V before INT4 per-token-head quantization (and
+    # to Q / the attention output at read time).  "rht": full-head-dim
+    # randomized Hadamard (upstream default); "none": plain INT4, no
+    # rotation; "bdr": normalized block-diagonal Hadamard (saw-int4 BDR).
+    "VLLM_KV_ROTATION_MODE": env_with_choices(
+        "VLLM_KV_ROTATION_MODE", "rht", ["rht", "none", "bdr"]
+    ),
+    # BDR block size; a power of 2 that divides head_dim.  Only read when
+    # VLLM_KV_ROTATION_MODE=bdr.
+    "VLLM_KV_HADAMARD_ORDER": lambda: int(os.getenv("VLLM_KV_HADAMARD_ORDER", "16")),
+    # Tri-state: unset → rotate V iff mode is "rht" (each mode's native
+    # default); "1"/"0" force V-side rotation on/off.
+    "VLLM_KV_ROTATE_V": lambda: {"1": True, "0": False}.get(
+        os.getenv("VLLM_KV_ROTATE_V", "").strip()
+    ),
+    # Directory holding k-means centroid files
+    # ({k,v}_layer_<L>_clusters_<N>_centers.pt); setting it enables the
+    # k-means residual INT4 KV mode.
+    "VLLM_KV_CENTROIDS_PATH": lambda: os.getenv("VLLM_KV_CENTROIDS_PATH"),
+    "VLLM_KV_N_CLUSTERS": lambda: int(os.getenv("VLLM_KV_N_CLUSTERS", "16")),
+    # Dump BF16 K/V activations per layer for k-means calibration.
+    "VLLM_DUMP_KVCACHE": lambda: bool(int(os.getenv("VLLM_DUMP_KVCACHE", "0"))),
+    "VLLM_DUMP_KVCACHE_TOKENS": lambda: int(
+        os.getenv("VLLM_DUMP_KVCACHE_TOKENS", "512")
+    ),
+    "VLLM_DUMP_KVCACHE_DIR": lambda: os.getenv("VLLM_DUMP_KVCACHE_DIR"),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values
     # are "warn" (print a warning on each sync) or "error" (raise on sync).
