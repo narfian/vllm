@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     VLLM_KV_ROTATION_MODE: Literal["rht", "none", "bdr"] = "rht"
     VLLM_KV_HADAMARD_ORDER: int = 16
     VLLM_KV_ROTATE_V: bool | None = None
+    VLLM_KV_FUSE_HADAMARD: bool = True
     VLLM_KV_CENTROIDS_PATH: str | None = None
     VLLM_KV_N_CLUSTERS: int = 16
     VLLM_DUMP_KVCACHE: bool = False
@@ -611,6 +612,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default); "1"/"0" force V-side rotation on/off.
     "VLLM_KV_ROTATE_V": lambda: {"1": True, "0": False}.get(
         os.getenv("VLLM_KV_ROTATE_V", "").strip()
+    ),
+    # Fuse the BDR block-Hadamard into the INT4 reshape-and-cache kernel
+    # (single kernel, no fp32 pre-rotation pass).  Only read in "bdr" mode;
+    # set to 0 to fall back to the Python-level rotation.
+    "VLLM_KV_FUSE_HADAMARD": lambda: bool(
+        int(os.getenv("VLLM_KV_FUSE_HADAMARD", "1"))
     ),
     # Directory holding k-means centroid files
     # ({k,v}_layer_<L>_clusters_<N>_centers.pt); setting it enables the

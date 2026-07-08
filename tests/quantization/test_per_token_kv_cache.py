@@ -732,26 +732,45 @@ def test_triton_unified_attention_per_token_head_scale(
 # 7. INT4 rotation modes (rht / none / bdr — saw-int4 BDR)
 # ===========================================================================
 ROTATION_MODE_PARAMS = [
-    # (mode, order, rotate_v)
-    ("rht", None, None),
-    ("none", None, None),
-    ("bdr", 16, False),
-    ("bdr", 128, False),
-    ("bdr", 16, True),
+    # (mode, order, rotate_v, fuse)
+    ("rht", None, None, None),
+    ("none", None, None, None),
+    ("bdr", 16, False, False),
+    ("bdr", 16, False, True),
+    ("bdr", 128, False, False),
+    ("bdr", 128, False, True),
+    ("bdr", 16, True, False),
+    ("bdr", 16, True, True),
 ]
-ROTATION_MODE_IDS = ["rht", "none", "bdr16-k", "bdr128-k", "bdr16-kv"]
+ROTATION_MODE_IDS = [
+    "rht",
+    "none",
+    "bdr16-k-py",
+    "bdr16-k-fused",
+    "bdr128-k-py",
+    "bdr128-k-fused",
+    "bdr16-kv-py",
+    "bdr16-kv-fused",
+]
 
 
 @pytest.fixture
 def rotation_env(monkeypatch):
     """Set the INT4 rotation env vars and reset the cached config."""
 
-    def _set(mode: str, order: int | None = None, rotate_v: bool | None = None):
+    def _set(
+        mode: str,
+        order: int | None = None,
+        rotate_v: bool | None = None,
+        fuse: bool | None = None,
+    ):
         monkeypatch.setenv("VLLM_KV_ROTATION_MODE", mode)
         if order is not None:
             monkeypatch.setenv("VLLM_KV_HADAMARD_ORDER", str(order))
         if rotate_v is not None:
             monkeypatch.setenv("VLLM_KV_ROTATE_V", "1" if rotate_v else "0")
+        if fuse is not None:
+            monkeypatch.setenv("VLLM_KV_FUSE_HADAMARD", "1" if fuse else "0")
         _reset_rotation_config_for_testing()
 
     yield _set
@@ -781,15 +800,19 @@ def test_block_hadamard_properties():
 
 
 def test_rotation_config_defaults(rotation_env):
-    rotation_env("rht")
-    assert _get_rotation_config() == ("rht", 0, True)
+    # Fusion applies to bdr only; rht/none report fuse=False even with the
+    # env forced on.
+    rotation_env("rht", fuse=True)
+    assert _get_rotation_config() == ("rht", 0, True, False)
     rotation_env("bdr", order=32)
-    assert _get_rotation_config() == ("bdr", 32, False)
-    rotation_env("bdr", order=32, rotate_v=True)
-    assert _get_rotation_config() == ("bdr", 32, True)
+    assert _get_rotation_config() == ("bdr", 32, False, True)
+    rotation_env("bdr", order=32, fuse=False)
+    assert _get_rotation_config() == ("bdr", 32, False, False)
+    rotation_env("bdr", order=32, rotate_v=True, fuse=True)
+    assert _get_rotation_config() == ("bdr", 32, True, True)
     # "none" never rotates V, even when forced on.
-    rotation_env("none", rotate_v=True)
-    assert _get_rotation_config() == ("none", 0, False)
+    rotation_env("none", rotate_v=True, fuse=True)
+    assert _get_rotation_config() == ("none", 0, False, False)
 
 
 def test_rotation_config_rejects_bad_order(rotation_env):
@@ -799,10 +822,12 @@ def test_rotation_config_rejects_bad_order(rotation_env):
 
 
 @pytest.mark.parametrize(
-    "mode,order,rotate_v", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
+    "mode,order,rotate_v,fuse", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
 )
 @torch.inference_mode()
-def test_int4_write_round_trip_rotation_modes(rotation_env, mode, order, rotate_v):
+def test_int4_write_round_trip_rotation_modes(
+    rotation_env, mode, order, rotate_v, fuse
+):
     """Kernel-quantized cache dequantizes back to the input under each
     rotation mode's inverse."""
     from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
@@ -811,8 +836,8 @@ def test_int4_write_round_trip_rotation_modes(rotation_env, mode, order, rotate_
 
     torch.set_default_device(DEVICE_TYPE)
     set_random_seed(0)
-    rotation_env(mode, order=order, rotate_v=rotate_v)
-    _, cfg_order, cfg_rotate_v = _get_rotation_config()
+    rotation_env(mode, order=order, rotate_v=rotate_v, fuse=fuse)
+    _, cfg_order, cfg_rotate_v, _ = _get_rotation_config()
 
     num_tokens, num_heads, head_size, block_size = 16, 4, 128, 16
     num_blocks = num_tokens // block_size + 2
@@ -865,7 +890,7 @@ def test_int4_write_round_trip_rotation_modes(rotation_env, mode, order, rotate_
 
 
 @pytest.mark.parametrize(
-    "mode,order,rotate_v", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
+    "mode,order,rotate_v,fuse", ROTATION_MODE_PARAMS, ids=ROTATION_MODE_IDS
 )
 @pytest.mark.parametrize("q_len,kv_len", [(1, 128), (64, 64)])
 @pytest.mark.parametrize("num_heads", [(4, 4), (8, 4)])
@@ -875,6 +900,7 @@ def test_int4_unified_attention_e2e_rotation_modes(
     mode: str,
     order: int | None,
     rotate_v: bool | None,
+    fuse: bool | None,
     q_len: int,
     kv_len: int,
     num_heads: tuple[int, int],
@@ -889,7 +915,7 @@ def test_int4_unified_attention_e2e_rotation_modes(
 
     torch.set_default_device(DEVICE_TYPE)
     set_random_seed(0)
-    rotation_env(mode, order=order, rotate_v=rotate_v)
+    rotation_env(mode, order=order, rotate_v=rotate_v, fuse=fuse)
 
     num_query_heads, num_kv_heads = num_heads
     head_size, block_size = 128, 16
@@ -1119,3 +1145,78 @@ def test_int4_rotation_mismatch_is_detected(rotation_env):
     assert rel_mismatch > 0.3, (
         f"order mismatch should decorrelate the output: {rel_mismatch:.4f}"
     )
+
+
+@pytest.mark.parametrize("order", [16, 128])
+@pytest.mark.parametrize("rotate_v", [False, True])
+@pytest.mark.parametrize("head_size", [128, 96])
+@torch.inference_mode()
+def test_int4_fused_vs_unfused_write_equivalence(
+    rotation_env, order: int, rotate_v: bool, head_size: int
+):
+    """The in-kernel FWHT must produce the same cache as the Python
+    pre-rotation within fp rounding (±1 nibble LSB, 1-ulp scale shifts)."""
+    from vllm.v1.attention.ops.int4_per_token_head import reshape_and_cache_int4
+
+    if head_size % order:
+        pytest.skip("order must divide head_size")
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    num_tokens, num_heads, block_size = 64, 4, 16
+    num_blocks = num_tokens // block_size + 1
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(num_tokens, num_heads, head_size, dtype=torch.bfloat16)
+    slot_mapping = torch.arange(num_tokens, dtype=torch.long)
+
+    def _write(fuse: bool):
+        rotation_env("bdr", order=order, rotate_v=rotate_v, fuse=fuse)
+        kc = torch.zeros(
+            num_blocks, block_size, num_heads, head_size // 2, dtype=torch.uint8
+        )
+        vc = torch.zeros_like(kc)
+        ks = torch.ones(num_blocks, block_size, num_heads, dtype=torch.float32)
+        vs = torch.ones_like(ks)
+        reshape_and_cache_int4(
+            key, value, kc, vc, slot_mapping, k_scale_cache=ks, v_scale_cache=vs
+        )
+        return kc, vc, ks, vs
+
+    kc_u, vc_u, ks_u, vs_u = _write(fuse=False)
+    kc_f, vc_f, ks_f, vs_f = _write(fuse=True)
+
+    if not rotate_v:
+        # V is untouched by fusion when not rotated — must be byte-exact.
+        assert torch.equal(vc_u, vc_f)
+        assert torch.equal(vs_u, vs_f)
+
+    def _unpack(cache, sc):
+        bits = sc.view(torch.int32)
+        zp = (bits & 0xF).to(torch.float32)
+        scale = (bits & -16).view(torch.float32)
+        lo = (cache & 0xF).to(torch.float32)
+        hi = ((cache >> 4) & 0xF).to(torch.float32)
+        full = torch.zeros(*cache.shape[:-1], head_size)
+        full[..., 0::2] = lo
+        full[..., 1::2] = hi
+        return full, zp, scale
+
+    pairs = [(kc_u, ks_u, kc_f, ks_f)]
+    if rotate_v:
+        pairs.append((vc_u, vs_u, vc_f, vs_f))
+    for cache_u, sc_u, cache_f, sc_f in pairs:
+        q_u, zp_u, scale_u = _unpack(cache_u, sc_u)
+        q_f, zp_f, scale_f = _unpack(cache_f, sc_f)
+        torch.testing.assert_close(scale_f, scale_u, rtol=1e-2, atol=0)
+        deq_u = (q_u - zp_u[..., None]) * scale_u[..., None]
+        deq_f = (q_f - zp_f[..., None]) * scale_f[..., None]
+        # Every element within ±1 LSB — a layout/permutation bug violates
+        # this massively.  The flip *fraction* is looser: the unfused
+        # hadacore tier computes in bf16 while the fused FWHT is fp32, so
+        # large orders legitimately land on rounding boundaries often
+        # (~16% single-LSB flips at order 128), but never beyond 1 LSB.
+        lsb = (scale_u + scale_f)[..., None]
+        assert ((deq_f - deq_u).abs() <= lsb + 1e-6).all()
+        mismatch = ((deq_f - deq_u).abs() > 1e-6).float().mean()
+        assert mismatch < 0.5, f"nibble mismatch fraction {mismatch:.4f}"

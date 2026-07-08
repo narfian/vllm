@@ -56,6 +56,23 @@ def unpack_int4_nibbles(packed):
     return packed & 0xF, (packed >> 4) & 0xF
 
 
+@triton.jit
+def _fwht_blocks(x, SIZE: tl.constexpr, LOG: tl.constexpr):
+    """Unnormalized FWHT on each contiguous 2**LOG block tiling SIZE.
+
+    One ``tl.gather`` per butterfly stage: fetch the partner lane via the
+    compile-time permutation ``i ^ stride``, then pick add vs subtract by
+    testing bit ``s`` of the lane index.
+    """
+    i = tl.arange(0, SIZE)
+    for s in tl.static_range(0, LOG):
+        partner = i ^ (1 << s)
+        x_p = tl.gather(x, partner, 0)
+        is_lo = ((i >> s) & 1) == 0
+        x = tl.where(is_lo, x + x_p, x_p - x)
+    return x
+
+
 # ----------------------------------------------------------------------
 # Write path: RHT + pack + per-(token, head) scale
 # ----------------------------------------------------------------------
@@ -90,8 +107,21 @@ def _reshape_cache_int4_kernel(
     head_size: tl.constexpr,
     head_size_v: tl.constexpr,
     PACKED_HEAD_PADDED: tl.constexpr,
+    HEAD_PADDED: tl.constexpr,
+    FUSE_BDR: tl.constexpr,
+    FWHT_LOG: tl.constexpr,
+    FWHT_SCALE: tl.constexpr,
+    ROTATE_V: tl.constexpr,
 ):
-    """INT4 asymmetric quantization with zero-point steganography."""
+    """INT4 asymmetric quantization with zero-point steganography.
+
+    With ``FUSE_BDR`` the normalized block-diagonal Hadamard (saw-int4 BDR)
+    runs inside this kernel on the natural-order row before the even/odd
+    split, replacing the Python pre-rotation pass.  The padded tail region
+    is whole zero blocks (order divides head_size), so it never contaminates
+    the transform; the dtype round-trip matches the unfused path's
+    ``block_hadamard(x.float(), order).to(x.dtype)`` within fp rounding.
+    """
     tok = tl.program_id(0)
     head = tl.program_id(1)
 
@@ -111,8 +141,22 @@ def _reshape_cache_int4_kernel(
     odd_k_mask = odd_offs < head_size
     key_base = key_ptr + tok * stride_key_tok + head * stride_key_head
 
-    k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(tl.float32)
-    k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(tl.float32)
+    if FUSE_BDR:
+        dim_offs = tl.arange(0, HEAD_PADDED)
+        k_row = tl.load(
+            key_base + dim_offs, mask=dim_offs < head_size, other=0.0
+        ).to(tl.float32)
+        k_row = _fwht_blocks(k_row, HEAD_PADDED, FWHT_LOG) * FWHT_SCALE
+        k_row = k_row.to(key_ptr.dtype.element_ty).to(tl.float32)
+        k_even = tl.gather(k_row, even_offs, 0)
+        k_odd = tl.gather(k_row, odd_offs, 0)
+    else:
+        k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(
+            tl.float32
+        )
+        k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(
+            tl.float32
+        )
 
     k_min = tl.minimum(
         tl.min(tl.where(even_k_mask, k_even, float("inf"))),
@@ -185,8 +229,22 @@ def _reshape_cache_int4_kernel(
     odd_v_mask = odd_offs < head_size_v
     val_base = value_ptr + tok * stride_val_tok + head * stride_val_head
 
-    v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(tl.float32)
-    v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(tl.float32)
+    if FUSE_BDR and ROTATE_V:
+        v_dim_offs = tl.arange(0, HEAD_PADDED)
+        v_row = tl.load(
+            val_base + v_dim_offs, mask=v_dim_offs < head_size_v, other=0.0
+        ).to(tl.float32)
+        v_row = _fwht_blocks(v_row, HEAD_PADDED, FWHT_LOG) * FWHT_SCALE
+        v_row = v_row.to(value_ptr.dtype.element_ty).to(tl.float32)
+        v_even = tl.gather(v_row, even_offs, 0)
+        v_odd = tl.gather(v_row, odd_offs, 0)
+    else:
+        v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(
+            tl.float32
+        )
+        v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(
+            tl.float32
+        )
 
     v_min = tl.minimum(
         tl.min(tl.where(even_v_mask, v_even, float("inf"))),
@@ -266,11 +324,29 @@ def _run_reshape_kernel(
     v_scale_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     packing_factor: int,
+    fwht_order: int = 0,
+    rotate_v: bool = False,
 ) -> None:
-    """Launch the packed INT4 reshape kernel."""
+    """Launch the packed INT4 reshape kernel.
+
+    ``fwht_order > 0`` fuses the normalized block-Hadamard of that order
+    into the kernel (BDR); V is rotated iff ``rotate_v``.
+    """
     num_tokens, num_kv_heads, head_size = key.shape
     head_size_v = value.shape[2]
     assert head_size % packing_factor == 0 and head_size_v % packing_factor == 0
+    fuse = fwht_order > 0
+    if fuse:
+        if head_size % fwht_order:
+            raise ValueError(
+                f"VLLM_KV_HADAMARD_ORDER={fwht_order} must divide "
+                f"head_dim={head_size}"
+            )
+        if rotate_v and head_size_v % fwht_order:
+            raise ValueError(
+                f"VLLM_KV_HADAMARD_ORDER={fwht_order} must divide "
+                f"v head_dim={head_size_v}"
+            )
     packed_padded = triton.next_power_of_2(
         max(head_size, head_size_v) // packing_factor
     )
@@ -307,6 +383,11 @@ def _run_reshape_kernel(
         head_size=head_size,
         head_size_v=head_size_v,
         PACKED_HEAD_PADDED=packed_padded,
+        HEAD_PADDED=packed_padded * packing_factor,
+        FUSE_BDR=fuse,
+        FWHT_LOG=fwht_order.bit_length() - 1 if fuse else 0,
+        FWHT_SCALE=fwht_order**-0.5 if fuse else 1.0,
+        ROTATE_V=rotate_v,
         num_warps=num_warps,
     )
 
@@ -947,7 +1028,9 @@ def reshape_and_cache_int4(
     v_scale_cache: torch.Tensor,
 ) -> None:
     """Pre-rotate (per VLLM_KV_ROTATION_MODE), pack to INT4 and write into
-    the paged cache."""
+    the paged cache.  In fused bdr mode the rotation runs inside the
+    reshape kernel instead of a Python pre-pass."""
+    mode, order, rotate_v, fuse = _get_rotation_config()
     key, value = _rotate_kv_for_write(key, value)
     _run_reshape_kernel(
         _reshape_cache_int4_kernel,
@@ -959,6 +1042,8 @@ def reshape_and_cache_int4(
         v_scale_cache=v_scale_cache,
         slot_mapping=slot_mapping,
         packing_factor=_INT4_PACKING_FACTOR,
+        fwht_order=order if fuse else 0,
+        rotate_v=rotate_v and fuse,
     )
 
 
@@ -1004,7 +1089,7 @@ def unified_attention_int4(
     compensation; "none" applies no rotation at all.  The output inverse
     is applied only when V was rotated at write time.
     """
-    mode, order, rotate_v = _get_rotation_config()
+    mode, order, rotate_v, _ = _get_rotation_config()
     q_orig_dtype = q.dtype
     head_size = q.shape[2]
     if mode == "rht":
@@ -1275,12 +1360,12 @@ def block_hadamard(x: torch.Tensor, order: int) -> torch.Tensor:
     return (fast_hadamard_transform(blocks) * order**-0.5).view(x.shape)
 
 
-# (mode, bdr_order, rotate_v) — resolved from env once, reset via
+# (mode, bdr_order, rotate_v, fuse) — resolved from env once, reset via
 # _reset_rotation_config_for_testing().
-_ROTATION_CONFIG: tuple[str, int, bool] | None = None
+_ROTATION_CONFIG: tuple[str, int, bool, bool] | None = None
 
 
-def _get_rotation_config() -> tuple[str, int, bool]:
+def _get_rotation_config() -> tuple[str, int, bool, bool]:
     global _ROTATION_CONFIG
     if _ROTATION_CONFIG is None:
         mode = envs.VLLM_KV_ROTATION_MODE
@@ -1292,7 +1377,8 @@ def _get_rotation_config() -> tuple[str, int, bool]:
         rotate_v = envs.VLLM_KV_ROTATE_V
         if rotate_v is None:
             rotate_v = mode == "rht"
-        _ROTATION_CONFIG = (mode, order, rotate_v and mode != "none")
+        fuse = mode == "bdr" and envs.VLLM_KV_FUSE_HADAMARD
+        _ROTATION_CONFIG = (mode, order, rotate_v and mode != "none", fuse)
     return _ROTATION_CONFIG
 
 
@@ -1304,12 +1390,12 @@ def _reset_rotation_config_for_testing() -> None:
 def _rotate_kv_for_write(
     key: torch.Tensor, value: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    mode, order, rotate_v = _get_rotation_config()
+    mode, order, rotate_v, fuse = _get_rotation_config()
     if mode == "rht":
         key = single_rht(key.float()).to(key.dtype)
         if rotate_v:
             value = single_rht(value.float()).to(value.dtype)
-    elif mode == "bdr":
+    elif mode == "bdr" and not fuse:
         key = block_hadamard(key.float(), order).to(key.dtype)
         if rotate_v:
             value = block_hadamard(value.float(), order).to(value.dtype)
@@ -1326,7 +1412,7 @@ def rotate_kv_centroids(
     for V iff V is rotated at write time).  Rotation is linear, hence
     ``rot(x - c) + rot(c) == rot(x)``.
     """
-    mode, order, rotate_v = _get_rotation_config()
+    mode, order, rotate_v, _ = _get_rotation_config()
     k, v = k_centroids.float(), v_centroids.float()
     if mode == "rht":
         k = single_rht(k)
