@@ -409,6 +409,16 @@ class TritonAttentionImpl(AttentionImpl):
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
 
+    # k-means ablation (INT4 + VLLM_KV_CENTROIDS_PATH): raw-domain centroids
+    # for write-side assignment, rotated-domain centroids for the read
+    # kernel, and one int32 cluster id per cache slot (K and V separately).
+    _k_centroids_raw: torch.Tensor | None = None
+    _v_centroids_raw: torch.Tensor | None = None
+    _k_centroids_rot: torch.Tensor | None = None
+    _v_centroids_rot: torch.Tensor | None = None
+    _k_cluster_ids: torch.Tensor | None = None
+    _v_cluster_ids: torch.Tensor | None = None
+
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
         """Extract per-head scale views from the padded head dimension.
 
@@ -542,6 +552,16 @@ class TritonAttentionImpl(AttentionImpl):
         self._kv_quant_mode = get_kv_quant_mode(kv_cache_dtype)
         self._is_per_token_head_quant = self._kv_quant_mode.is_per_token_head
 
+        self._kmeans_enabled = (
+            self._kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD
+            and envs.VLLM_KV_CENTROIDS_PATH is not None
+        )
+        self._dump_enabled = envs.VLLM_DUMP_KVCACHE
+        self._dump_done = not self._dump_enabled
+        self._dump_k_parts: list[torch.Tensor] = []
+        self._dump_v_parts: list[torch.Tensor] = []
+        self._dump_token_count = 0
+
         # Enable tensor descriptors for Q/K/V load/store on platforms that
         # benefit from HW 2D block reads (Intel Xe2/Xe3).  The dead branch
         # is eliminated at Triton compile time, so other platforms see
@@ -625,6 +645,10 @@ class TritonAttentionImpl(AttentionImpl):
             k_scale_cache = self._k_scale_cache
             v_scale_cache = self._v_scale_cache
             q_descale = k_descale = v_descale = None
+            k_centroids = self._k_centroids_rot if self._kmeans_enabled else None
+            v_centroids = self._v_centroids_rot if self._kmeans_enabled else None
+            k_cluster_ids = self._k_cluster_ids if self._kmeans_enabled else None
+            v_cluster_ids = self._v_cluster_ids if self._kmeans_enabled else None
         # FP8 per-tensor / auto path (original flow).
         else:
             key_cache, value_cache = kv_cache.unbind(1)
@@ -650,6 +674,8 @@ class TritonAttentionImpl(AttentionImpl):
             v_descale = layer._v_scale.expand(descale_shape)
             k_scale_cache = None
             v_scale_cache = None
+            k_centroids = v_centroids = None
+            k_cluster_ids = v_cluster_ids = None
 
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
@@ -697,6 +723,10 @@ class TritonAttentionImpl(AttentionImpl):
             kv_quant_mode=self._kv_quant_mode,
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
+            k_centroids=k_centroids,
+            v_centroids=v_centroids,
+            k_cluster_ids=k_cluster_ids,
+            v_cluster_ids=v_cluster_ids,
             chunk_lookback=self.chunk_lookback,
             use_td=self.use_td,
             mm_prefix_clamp_sliding_window=getattr(
@@ -763,6 +793,100 @@ class TritonAttentionImpl(AttentionImpl):
         )
         return output
 
+    def _ensure_kmeans_state(
+        self, kv_cache: torch.Tensor, layer: AttentionLayer
+    ) -> None:
+        if self._k_centroids_rot is not None:
+            return
+        import os
+
+        from vllm.distributed import get_tensor_model_parallel_rank
+        from vllm.model_executor.models.utils import extract_layer_index
+        from vllm.v1.attention.ops.int4_per_token_head import rotate_kv_centroids
+
+        path = envs.VLLM_KV_CENTROIDS_PATH
+        n = envs.VLLM_KV_N_CLUSTERS
+        lid = extract_layer_index(layer.layer_name)
+        device = kv_cache.device
+
+        def _load(prefix: str) -> torch.Tensor:
+            f = os.path.join(path, f"{prefix}_layer_{lid}_clusters_{n}_centers.pt")
+            c = torch.load(f, map_location="cpu", weights_only=True).float()
+            if c.shape[0] != n or c.shape[1] % self.head_size:
+                raise ValueError(f"bad centroid file {f}: shape {tuple(c.shape)}")
+            c = c.view(n, -1, self.head_size)
+            tp_rank = get_tensor_model_parallel_rank()
+            h_lo = tp_rank * self.num_kv_heads
+            return c[:, h_lo : h_lo + self.num_kv_heads].contiguous().to(device)
+
+        self._k_centroids_raw = _load("k")
+        self._v_centroids_raw = _load("v")
+        self._k_centroids_rot, self._v_centroids_rot = rotate_kv_centroids(
+            self._k_centroids_raw, self._v_centroids_raw
+        )
+        num_blocks, _, block_size = kv_cache.shape[:3]
+        self._k_cluster_ids = torch.zeros(
+            num_blocks * block_size, dtype=torch.int32, device=device
+        )
+        self._v_cluster_ids = torch.zeros_like(self._k_cluster_ids)
+        self._k_centroids_flat = self._k_centroids_raw.reshape(n, -1)
+        self._v_centroids_flat = self._v_centroids_raw.reshape(n, -1)
+        self._k_centroid_sqnorm = (self._k_centroids_flat**2).sum(-1)
+        self._v_centroid_sqnorm = (self._v_centroids_flat**2).sum(-1)
+
+    @staticmethod
+    def _assign_and_residual(
+        x: torch.Tensor,
+        centroids_raw: torch.Tensor,
+        centroids_flat: torch.Tensor,
+        sqnorm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Nearest-centroid id over the flattened (H*d) token vector and the
+        raw-domain residual ``x - c[cid]``."""
+        x_flat = x.reshape(x.shape[0], -1).float()
+        # argmin_c |x - c|^2 == argmin_c (|c|^2 - 2 x·c)
+        cid = (sqnorm[None, :] - 2.0 * (x_flat @ centroids_flat.t())).argmin(dim=1)
+        residual = (x.float() - centroids_raw[cid]).to(x.dtype)
+        return cid.to(torch.int32), residual
+
+    def _maybe_dump_kv(
+        self, layer: AttentionLayer, key: torch.Tensor, value: torch.Tensor
+    ) -> None:
+        """Accumulate BF16 K/V for k-means calibration; save once per layer."""
+        if self._dump_done:
+            return
+        self._dump_k_parts.append(key.detach().cpu())
+        self._dump_v_parts.append(value.detach().cpu())
+        self._dump_token_count += key.shape[0]
+        limit = envs.VLLM_DUMP_KVCACHE_TOKENS
+        if self._dump_token_count < limit:
+            return
+        self._dump_done = True
+
+        import os
+
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+            tensor_model_parallel_all_gather,
+        )
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        k = torch.cat(self._dump_k_parts, dim=0)[:limit]
+        v = torch.cat(self._dump_v_parts, dim=0)[:limit]
+        self._dump_k_parts.clear()
+        self._dump_v_parts.clear()
+        if get_tensor_model_parallel_world_size() > 1:
+            k = tensor_model_parallel_all_gather(k.to(key.device), dim=1).cpu()
+            v = tensor_model_parallel_all_gather(v.to(value.device), dim=1).cpu()
+        if get_tensor_model_parallel_rank() == 0:
+            out_dir = envs.VLLM_DUMP_KVCACHE_DIR or "."
+            os.makedirs(out_dir, exist_ok=True)
+            lid = extract_layer_index(layer.layer_name)
+            out = os.path.join(out_dir, f"kv_calibration_layer_{lid}.pt")
+            torch.save({"k": k, "v": v, "indices": torch.arange(k.shape[0])}, out)
+            logger.info("Dumped %d KV tokens for layer %d to %s", limit, lid, out)
+
     def do_kv_cache_update(
         self,
         layer: AttentionLayer,
@@ -775,6 +899,8 @@ class TritonAttentionImpl(AttentionImpl):
             # For encoder attention,
             # we use direct Q, K, V tensors without caching
             return
+        if not self._dump_done:
+            self._maybe_dump_kv(layer, key, value)
         # Reshape the input keys and values and store them in the cache.
         if self._is_per_token_head_quant:
             self._ensure_scale_caches(kv_cache)
@@ -784,6 +910,24 @@ class TritonAttentionImpl(AttentionImpl):
             if self._kv_quant_mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
                 key_cache = key_cache.view(self.fp8_dtype)
                 value_cache = value_cache.view(self.fp8_dtype)
+            if self._kmeans_enabled:
+                self._ensure_kmeans_state(kv_cache, layer)
+                k_cid, key = self._assign_and_residual(
+                    key,
+                    self._k_centroids_raw,
+                    self._k_centroids_flat,
+                    self._k_centroid_sqnorm,
+                )
+                v_cid, value = self._assign_and_residual(
+                    value,
+                    self._v_centroids_raw,
+                    self._v_centroids_flat,
+                    self._v_centroid_sqnorm,
+                )
+                valid = slot_mapping >= 0
+                slots = slot_mapping[valid]
+                self._k_cluster_ids[slots] = k_cid[valid]
+                self._v_cluster_ids[slots] = v_cid[valid]
             triton_reshape_and_cache_flash_per_token_head_quant(
                 key,
                 value,

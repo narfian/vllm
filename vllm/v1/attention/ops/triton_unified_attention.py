@@ -837,6 +837,12 @@ def unified_attention(
     kv_quant_mode: KVQuantMode = KVQuantMode.NONE,
     k_scale_cache=None,  # [num_blocks, block_size, num_kv_heads] float32
     v_scale_cache=None,  # [num_blocks, block_size, num_kv_heads] float32
+    # k-means ablation (INT4 only): rotated (N, H, d) centroid tables and
+    # per-slot int32 cluster ids; the cache holds only the INT4 residual.
+    k_centroids=None,
+    v_centroids=None,
+    k_cluster_ids=None,
+    v_cluster_ids=None,
     # Chunked attention: restrict attention to aligned blocks with lookback.
     chunk_lookback=-1,
     # Tensor-descriptor mode: use ``tl.make_tensor_descriptor`` for Q/K/V
@@ -891,6 +897,10 @@ def unified_attention(
             softmax_segm_output=softmax_segm_output,
             softmax_segm_max=softmax_segm_max,
             softmax_segm_expsum=softmax_segm_expsum,
+            k_centroids=k_centroids,
+            v_centroids=v_centroids,
+            k_cluster_ids=k_cluster_ids,
+            v_cluster_ids=v_cluster_ids,
         )
         return
 

@@ -338,6 +338,18 @@ def _attn_packed(
     softcap,
     k_scale_cache_ptr,
     v_scale_cache_ptr,
+    # k-means ablation: per-slot int32 cluster ids + (N, H, d) centroid
+    # tables in the cache (rotated) domain.  The cache then holds only the
+    # INT4 residual; the centroid term is added back fp32-exact below.
+    k_centroids_ptr,
+    v_centroids_ptr,
+    k_cid_ptr,
+    v_cid_ptr,
+    stride_kc_n: tl.int64,
+    stride_kc_head: tl.int64,
+    stride_vc_n: tl.int64,
+    stride_vc_head: tl.int64,
+    HAS_KV_CENTROIDS: tl.constexpr,
     num_query_heads: tl.constexpr,
     num_queries_per_kv: tl.constexpr,
     block_table_stride: tl.int64,
@@ -574,6 +586,30 @@ def _attn_packed(
             scale * k_token_head_scales[None, :]
         )
 
+        if HAS_KV_CENTROIDS:
+            slot_ids = physical_block_idx * BLOCK_SIZE + slot_in_blk
+            k_cid = tl.load(k_cid_ptr + slot_ids, mask=tile_mask, other=0).to(
+                tl.int64
+            )
+            v_cid = tl.load(v_cid_ptr + slot_ids, mask=tile_mask, other=0).to(
+                tl.int64
+            )
+            kc_base = k_cid[None, :] * stride_kc_n + kv_head_idx * stride_kc_head
+            KC_s0 = tl.load(
+                k_centroids_ptr + kc_base + offs_s0[:, None],
+                mask=mask_s0[:, None] & tile_mask[None, :],
+                other=0.0,
+            )
+            KC_s1 = tl.load(
+                k_centroids_ptr + kc_base + offs_s1[:, None],
+                mask=mask_s1[:, None] & tile_mask[None, :],
+                other=0.0,
+            )
+            # The centroid lives in fp32 (no quantization), so only the
+            # softmax scale applies — not the per-(token, head) k scale or
+            # the zero-point correction, which belong to the residual.
+            S += (tl.dot(Q_s0, KC_s0) + tl.dot(Q_s1, KC_s1)) * scale
+
         if USE_SOFTCAP:
             S = apply_softcap(S, softcap)
 
@@ -595,11 +631,27 @@ def _attn_packed(
         acc_s0 = acc_s0 * alpha[:, None]
         acc_s1 = acc_s1 * alpha[:, None]
 
+        if HAS_KV_CENTROIDS:
+            vc_base = v_cid[:, None] * stride_vc_n + kv_head_idx * stride_vc_head
+            VC_s0 = tl.load(
+                v_centroids_ptr + vc_base + offs_s0[None, :],
+                mask=tile_mask[:, None] & mask_s0[None, :],
+                other=0.0,
+            )
+            VC_s1 = tl.load(
+                v_centroids_ptr + vc_base + offs_s1[None, :],
+                mask=tile_mask[:, None] & mask_s1[None, :],
+                other=0.0,
+            )
+
         if SLIDING_WINDOW:
             qpos_lo = q_block_local_idx * BLOCK_Q
             sw_mask = (context_len + qpos_lo - seq_offset) < SLIDING_WINDOW
             V_s0 = tl.where(sw_mask[:, None], V_s0, 0.0)
             V_s1 = tl.where(sw_mask[:, None], V_s1, 0.0)
+            if HAS_KV_CENTROIDS:
+                VC_s0 = tl.where(sw_mask[:, None], VC_s0, 0.0)
+                VC_s1 = tl.where(sw_mask[:, None], VC_s1, 0.0)
 
         # Fuse v per-(token, head) scale into P.  INT4 also subtracts
         # the v-zero-point contribution from each stream once.
@@ -607,6 +659,12 @@ def _attn_packed(
         Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
         acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
         acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
+
+        if HAS_KV_CENTROIDS:
+            # Centroid V term: fp32-exact, so raw P (no v scale / zp).
+            P_f = P.to(tl.float32)
+            acc_s0 += tl.dot(P_f, VC_s0)
+            acc_s1 += tl.dot(P_f, VC_s1)
 
     # Epilogue.  2D writes the final output with optional FP8 clamp;
     # 3D writes the per-segment partials (output / max / expsum) for
@@ -693,6 +751,10 @@ def _launch_packed_attn(
     softmax_segm_max,
     softmax_segm_expsum,
     packing_factor: int,
+    k_centroids=None,
+    v_centroids=None,
+    k_cluster_ids=None,
+    v_cluster_ids=None,
 ):
     """Launch ``_attn_packed`` for one of the sub-byte modes.
 
@@ -753,6 +815,18 @@ def _launch_packed_attn(
     segm_expsum_ptr = softmax_segm_expsum if use_3d else out
     num_segments = num_par_softmax_segments if use_3d else 1
 
+    has_centroids = k_centroids is not None
+    if has_centroids:
+        assert v_centroids is not None
+        assert k_cluster_ids is not None and v_cluster_ids is not None
+        assert k_centroids.stride(2) == 1 and v_centroids.stride(2) == 1
+        stride_kc_n, stride_kc_head = k_centroids.stride(0), k_centroids.stride(1)
+        stride_vc_n, stride_vc_head = v_centroids.stride(0), v_centroids.stride(1)
+    else:
+        # Placeholder pointers (never dereferenced: constexpr-off branch).
+        k_centroids = v_centroids = k_cluster_ids = v_cluster_ids = out
+        stride_kc_n = stride_kc_head = stride_vc_n = stride_vc_head = 0
+
     grid: tuple[Any, ...]
     if use_3d:
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
@@ -779,6 +853,15 @@ def _launch_packed_attn(
         softcap=softcap,
         k_scale_cache_ptr=k_scale_cache,
         v_scale_cache_ptr=v_scale_cache,
+        k_centroids_ptr=k_centroids,
+        v_centroids_ptr=v_centroids,
+        k_cid_ptr=k_cluster_ids,
+        v_cid_ptr=v_cluster_ids,
+        stride_kc_n=stride_kc_n,
+        stride_kc_head=stride_kc_head,
+        stride_vc_n=stride_vc_n,
+        stride_vc_head=stride_vc_head,
+        HAS_KV_CENTROIDS=has_centroids,
         num_query_heads=num_query_heads,
         num_queries_per_kv=num_queries_per_kv,
         block_table_stride=block_table.stride(0),
@@ -906,6 +989,10 @@ def unified_attention_int4(
     softmax_segm_output: torch.Tensor | None = None,
     softmax_segm_max: torch.Tensor | None = None,
     softmax_segm_expsum: torch.Tensor | None = None,
+    k_centroids: torch.Tensor | None = None,
+    v_centroids: torch.Tensor | None = None,
+    k_cluster_ids: torch.Tensor | None = None,
+    v_cluster_ids: torch.Tensor | None = None,
 ) -> None:
     """Paged attention over the INT4 packed cache, writing into *out*.
 
@@ -952,6 +1039,10 @@ def unified_attention_int4(
         softmax_segm_max=softmax_segm_max,
         softmax_segm_expsum=softmax_segm_expsum,
         packing_factor=_INT4_PACKING_FACTOR,
+        k_centroids=k_centroids,
+        v_centroids=v_centroids,
+        k_cluster_ids=k_cluster_ids,
+        v_cluster_ids=v_cluster_ids,
     )
 
     if rotate_v:
@@ -1223,3 +1314,26 @@ def _rotate_kv_for_write(
         if rotate_v:
             value = block_hadamard(value.float(), order).to(value.dtype)
     return key, value
+
+
+def rotate_kv_centroids(
+    k_centroids: torch.Tensor, v_centroids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate raw-domain k-means centroids into the cache domain.
+
+    The cache stores the rotated INT4 residual ``rot(x - c)``; the read
+    kernel adds the centroid term back, so it needs ``rot(c)`` for K (and
+    for V iff V is rotated at write time).  Rotation is linear, hence
+    ``rot(x - c) + rot(c) == rot(x)``.
+    """
+    mode, order, rotate_v = _get_rotation_config()
+    k, v = k_centroids.float(), v_centroids.float()
+    if mode == "rht":
+        k = single_rht(k)
+        if rotate_v:
+            v = single_rht(v)
+    elif mode == "bdr":
+        k = block_hadamard(k, order)
+        if rotate_v:
+            v = block_hadamard(v, order)
+    return k.contiguous(), v.contiguous()
