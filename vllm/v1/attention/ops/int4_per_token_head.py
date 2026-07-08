@@ -1097,7 +1097,7 @@ def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
     assert d & (d - 1) == 0, f"Requires power-of-2 dim, got {d}"
 
     # Tier 1 — hadacore on CUDA.
-    if _hadacore_available() and 0 < d <= (1 << 15):
+    if _hadacore_available() and x.is_cuda and 0 < d <= (1 << 15):
         from vllm import _custom_ops as ops
 
         # hadacore returns x @ (H/√d); rescale to the unnormalized H × x
@@ -1193,7 +1193,7 @@ def _get_rotation_config() -> tuple[str, int, bool]:
     global _ROTATION_CONFIG
     if _ROTATION_CONFIG is None:
         mode = envs.VLLM_KV_ROTATION_MODE
-        order = envs.VLLM_KV_HADAMARD_ORDER
+        order = envs.VLLM_KV_HADAMARD_ORDER if mode == "bdr" else 0
         if mode == "bdr" and (order < 2 or order & (order - 1)):
             raise ValueError(
                 f"VLLM_KV_HADAMARD_ORDER must be a power of 2 >= 2, got {order}"

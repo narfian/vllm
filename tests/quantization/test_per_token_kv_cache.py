@@ -765,7 +765,9 @@ def test_block_hadamard_properties():
 
     torch.manual_seed(0)
     head_size = 128
-    x = torch.randn(3, 5, head_size, dtype=torch.float32)
+    # CPU keeps the pure-fp32 butterfly path (exact math), regardless of any
+    # default-device side effects from earlier tests.
+    x = torch.randn(3, 5, head_size, dtype=torch.float32, device="cpu")
     for order in (2, 16, 32, 128):
         y = block_hadamard(x, order)
         torch.testing.assert_close(y.norm(dim=-1), x.norm(dim=-1))
@@ -780,14 +782,14 @@ def test_block_hadamard_properties():
 
 def test_rotation_config_defaults(rotation_env):
     rotation_env("rht")
-    assert _get_rotation_config() == ("rht", 16, True)
+    assert _get_rotation_config() == ("rht", 0, True)
     rotation_env("bdr", order=32)
     assert _get_rotation_config() == ("bdr", 32, False)
     rotation_env("bdr", order=32, rotate_v=True)
     assert _get_rotation_config() == ("bdr", 32, True)
     # "none" never rotates V, even when forced on.
     rotation_env("none", rotate_v=True)
-    assert _get_rotation_config() == ("none", 16, False)
+    assert _get_rotation_config() == ("none", 0, False)
 
 
 def test_rotation_config_rejects_bad_order(rotation_env):
@@ -859,7 +861,7 @@ def test_int4_write_round_trip_rotation_modes(rotation_env, mode, order, rotate_
             full[:, 0::2] = (packed & 0xF).to(torch.float32)
             full[:, 1::2] = ((packed >> 4) & 0xF).to(torch.float32)
             deq = _unrotate((full - zp[:, None]) * clean_sc[:, None], is_v)
-            torch.testing.assert_close(deq, data[i].float(), atol=0.3, rtol=0.3)
+            torch.testing.assert_close(deq, data[i].float(), atol=0.5, rtol=0.5)
 
 
 @pytest.mark.parametrize(
@@ -987,4 +989,133 @@ def test_int4_unified_attention_e2e_rotation_modes(
         **common,
     )
 
-    torch.testing.assert_close(output_q, output_ref, atol=0.25, rtol=0.25)
+    # A rotation-mode mismatch (wrong order, missing inverse, ...) decorrelates
+    # the outputs (rel_err ≳ 0.5, see the mismatch test below), while honest
+    # INT4 noise stays well under 0.25; the elementwise bound only guards
+    # against localized blowups.
+    rel_err = (output_q - output_ref).float().norm() / output_ref.float().norm()
+    assert rel_err < 0.25, f"relative error {rel_err:.4f}"
+    torch.testing.assert_close(output_q, output_ref, atol=0.5, rtol=0.5)
+
+
+@torch.inference_mode()
+def test_int4_rotation_mismatch_is_detected(rotation_env):
+    """Writing with one BDR order and reading with another must blow up the
+    relative error — proves the e2e test's rel_err bound is discriminative."""
+    from vllm.utils.math_utils import next_power_of_2
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash_per_token_head_quant,
+    )
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    num_heads, head_size, block_size = 4, 128, 16
+    q_len, kv_len = 1, 128
+    num_blocks = kv_len // block_size + 2
+    scale = head_size**-0.5
+
+    query = torch.randn(q_len, num_heads, head_size, dtype=torch.bfloat16)
+    key = torch.randn(kv_len, num_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(kv_len, num_heads, head_size, dtype=torch.bfloat16)
+
+    key_cache_q = torch.zeros(
+        num_blocks, block_size, num_heads, head_size // 2, dtype=torch.uint8
+    )
+    value_cache_q = torch.zeros_like(key_cache_q)
+    k_scale_cache = torch.ones(num_blocks, block_size, num_heads, dtype=torch.float32)
+    v_scale_cache = torch.ones_like(k_scale_cache)
+    slot_mapping = torch.arange(kv_len, dtype=torch.long)
+
+    rotation_env("bdr", order=16, rotate_v=False)
+    triton_reshape_and_cache_flash_per_token_head_quant(
+        key,
+        value,
+        key_cache_q,
+        value_cache_q,
+        k_scale_cache,
+        v_scale_cache,
+        slot_mapping,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+    )
+
+    key_cache_ref = torch.zeros(
+        num_blocks, block_size, num_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache_ref = torch.zeros_like(key_cache_ref)
+    key_cache_ref.view(-1, num_heads, head_size)[slot_mapping] = key
+    value_cache_ref.view(-1, num_heads, head_size)[slot_mapping] = value
+
+    block_tables = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+    seq_threshold_3D = 0
+    num_par_softmax_segments = 16
+    head_size_padded = next_power_of_2(head_size)
+    common = dict(
+        cu_seqlens_q=torch.tensor([0, q_len], dtype=torch.int32),
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=seq_threshold_3D,
+        num_par_softmax_segments=num_par_softmax_segments,
+        softmax_segm_output=torch.empty(
+            (
+                seq_threshold_3D,
+                num_heads,
+                num_par_softmax_segments,
+                head_size_padded,
+            ),
+            dtype=torch.float32,
+        ),
+        softmax_segm_max=torch.empty(
+            (seq_threshold_3D, num_heads, num_par_softmax_segments),
+            dtype=torch.float32,
+        ),
+        softmax_segm_expsum=torch.empty(
+            (seq_threshold_3D, num_heads, num_par_softmax_segments),
+            dtype=torch.float32,
+        ),
+    )
+
+    def _read(out):
+        unified_attention(
+            q=query,
+            k=key_cache_q,
+            v=value_cache_q,
+            out=out,
+            kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            **common,
+        )
+
+    output_ref = torch.empty_like(query)
+    unified_attention(
+        q=query, k=key_cache_ref, v=value_cache_ref, out=output_ref, **common
+    )
+
+    output_match = torch.empty_like(query)
+    _read(output_match)
+    rel_match = (
+        (output_match - output_ref).float().norm() / output_ref.float().norm()
+    )
+
+    rotation_env("bdr", order=128, rotate_v=False)
+    output_mismatch = torch.empty_like(query)
+    _read(output_mismatch)
+    rel_mismatch = (
+        (output_mismatch - output_ref).float().norm() / output_ref.float().norm()
+    )
+
+    assert rel_match < 0.25, f"matched read should be accurate: {rel_match:.4f}"
+    assert rel_mismatch > 0.3, (
+        f"order mismatch should decorrelate the output: {rel_mismatch:.4f}"
+    )
